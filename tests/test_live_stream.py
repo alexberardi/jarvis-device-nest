@@ -88,3 +88,32 @@ def test_off_without_camera_support_or_token(sdm, monkeypatch):
     assert asyncio.run(nest.NestProtocol().get_live_stream(_camera())) is None
     assert asyncio.run(nest.NestProtocol().extend_live_stream(_camera(), {})) is None
     assert sent == []
+
+
+def test_generates_a_webrtc_stream_from_the_offer(sdm):
+    sent, answers = sdm
+    answers["GenerateWebRtcStream"] = (200, {"results": {
+        "answerSdp": "v=0 answer", "expiresAt": "2026-12-01T01:05:00Z", "mediaSessionId": "ms1"}})
+    s = asyncio.run(nest.NestProtocol().get_webrtc_stream(_camera(), "v=0 offer"))
+    assert s.answer_sdp == "v=0 answer" and s.extension == {"media_session_id": "ms1"}
+    assert s.expires_at == datetime(2026, 12, 1, 1, 5, tzinfo=timezone.utc)
+    assert sent[0][1]["params"] == {"offerSdp": "v=0 offer"}
+
+
+def test_extends_a_webrtc_stream(sdm):
+    sent, answers = sdm
+    answers["ExtendWebRtcStream"] = (200, {"results": {"expiresAt": "2026-12-01T01:10:00Z", "mediaSessionId": "ms2"}})
+    s = asyncio.run(nest.NestProtocol().extend_webrtc_stream(_camera(), {"media_session_id": "ms1"}))
+    assert s.answer_sdp == "" and s.extension == {"media_session_id": "ms2"}
+    assert sent[0][1]["params"] == {"mediaSessionId": "ms1"}
+    answers["ExtendWebRtcStream"] = (404, {})
+    assert asyncio.run(nest.NestProtocol().extend_webrtc_stream(_camera(), {"media_session_id": "ms1"})) is None
+
+
+def test_webrtc_off_without_camera_support_or_offer(sdm, monkeypatch):
+    sent, _ = sdm
+    assert asyncio.run(nest.NestProtocol().get_webrtc_stream(_camera(), "")) is None
+    monkeypatch.setattr(nest, "_storage", FakeStorage(NEST_CAMERA_SUPPORT="off", NEST_ACCESS_TOKEN="at"))
+    assert asyncio.run(nest.NestProtocol().get_webrtc_stream(_camera(), "v=0")) is None
+    assert asyncio.run(nest.NestProtocol().extend_webrtc_stream(_camera(), {})) is None
+    assert sent == []
