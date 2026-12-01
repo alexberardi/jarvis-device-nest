@@ -21,6 +21,11 @@ try:  # SDK 0.20.0+; on an older SDK the protocol still loads and live view stay
 except ImportError:
     LiveStream = None  # type: ignore[assignment,misc]
 
+try:  # SDK 0.21.0+: WebRTC-only cameras (newer Nest doorbells)
+    from jarvis_command_sdk import WebRtcStream
+except ImportError:
+    WebRtcStream = None  # type: ignore[assignment,misc]
+
 try:
     from jarvis_log_client import JarvisLogger
 except ImportError:
@@ -196,6 +201,48 @@ class NestProtocol(IJarvisDeviceProtocol):
         if results is None:
             return None
         return self._live_stream(extension["url"], results)
+
+    async def get_webrtc_stream(self, device: DiscoveredDevice, offer_sdp: str) -> "WebRtcStream | None":
+        """GenerateWebRtcStream: Google's SDP answer to Jarvis's offer, for cameras whose
+        supportedProtocols is WEB_RTC only (battery and newer wired Nest doorbells/cams).
+
+        Google requires the offer's m-lines in the order audio, video, application, audio
+        recvonly (Opus), and the answer used within 30 seconds; Jarvis builds it so.
+        """
+        if WebRtcStream is None or _storage.get_secret("NEST_CAMERA_SUPPORT") != "on" or not offer_sdp:
+            return None
+        results = await self._execute_camera_command(
+            device.cloud_id or "", "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", {"offerSdp": offer_sdp}
+        )
+        answer: str = (results or {}).get("answerSdp", "")
+        if not answer:
+            return None
+        return self._webrtc_stream(answer, results)
+
+    async def extend_webrtc_stream(self, device: DiscoveredDevice, extension: dict[str, Any]) -> "WebRtcStream | None":
+        """ExtendWebRtcStream: the session keeps going with a later expiry."""
+        if WebRtcStream is None or not extension.get("media_session_id"):
+            return None
+        results = await self._execute_camera_command(
+            device.cloud_id or "",
+            "sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream",
+            {"mediaSessionId": extension["media_session_id"]},
+        )
+        if results is None:
+            return None
+        return self._webrtc_stream("", results, extension["media_session_id"])
+
+    @staticmethod
+    def _webrtc_stream(answer: str, results: dict[str, Any], session: str = "") -> "WebRtcStream":
+        expires: datetime | None = None
+        raw: str = results.get("expiresAt", "")
+        if raw:
+            try:
+                expires = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                expires = None
+        sid: str = results.get("mediaSessionId", "") or session
+        return WebRtcStream(answer, expires_at=expires, extension={"media_session_id": sid} if sid else {})
 
     @staticmethod
     def _live_stream(url: str, results: dict[str, Any]) -> "LiveStream":
