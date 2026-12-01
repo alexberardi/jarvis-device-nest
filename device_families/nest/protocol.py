@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 from jarvis_command_sdk import (
@@ -14,6 +15,11 @@ from jarvis_command_sdk import (
     AuthenticationConfig,
     JarvisStorage,
 )
+
+try:  # SDK 0.20.0+; on an older SDK the protocol still loads and live view stays off
+    from jarvis_command_sdk import LiveStream
+except ImportError:
+    LiveStream = None  # type: ignore[assignment,misc]
 
 try:
     from jarvis_log_client import JarvisLogger
@@ -160,6 +166,72 @@ class NestProtocol(IJarvisDeviceProtocol):
         if await self._camera_requires_rtsp(cloud_id):
             params["protocols"] = "RTSP"
         return f"nest:?{urlencode(params)}"
+
+    async def get_live_stream(self, device: DiscoveredDevice) -> "LiveStream | None":
+        """An RTSPS stream for a Nest camera that supports RTSP (wired Nest Hello, Nest Cam IQ...).
+
+        Calls GenerateRtspStream with the access token this package keeps; only the stream URL
+        (its short-lived stream token) leaves the package. WebRTC-only devices (the battery
+        Nest Doorbell/Cam) answer 400 and get None.
+        """
+        if LiveStream is None or _storage.get_secret("NEST_CAMERA_SUPPORT") != "on":
+            return None
+        results = await self._execute_camera_command(
+            device.cloud_id or "", "sdm.devices.commands.CameraLiveStream.GenerateRtspStream", {}
+        )
+        url: str = (results or {}).get("streamUrls", {}).get("rtspUrl", "")
+        if not url:
+            return None
+        return self._live_stream(url, results)
+
+    async def extend_live_stream(self, device: DiscoveredDevice, extension: dict[str, Any]) -> "LiveStream | None":
+        """ExtendRtspStream: the open RTSP session keeps playing with a later expiry."""
+        if LiveStream is None or not extension.get("token") or not extension.get("url"):
+            return None
+        results = await self._execute_camera_command(
+            device.cloud_id or "",
+            "sdm.devices.commands.CameraLiveStream.ExtendRtspStream",
+            {"streamExtensionToken": extension["token"]},
+        )
+        if results is None:
+            return None
+        return self._live_stream(extension["url"], results)
+
+    @staticmethod
+    def _live_stream(url: str, results: dict[str, Any]) -> "LiveStream":
+        expires: datetime | None = None
+        raw: str = results.get("expiresAt", "")
+        if raw:
+            try:
+                expires = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                expires = None
+        token: str = results.get("streamExtensionToken", "")
+        return LiveStream(url, expires_at=expires, extension={"token": token, "url": url} if token else {})
+
+    async def _execute_camera_command(self, cloud_id: str, command: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        """POST an SDM executeCommand; the results dict, or None on any failure (logged without URLs)."""
+        access_token: str | None = self._get_access_token()
+        if not access_token or not cloud_id:
+            return None
+        try:
+            import httpx
+        except ImportError:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    f"{SDM_API_BASE}/{cloud_id}:executeCommand",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    json={"command": command, "params": params},
+                )
+            if resp.status_code != 200:
+                logger.warning("Nest camera command failed", command=command, status=resp.status_code)
+                return None
+            return resp.json().get("results", {})
+        except Exception as e:
+            logger.warning("Nest camera command errored", command=command, error=type(e).__name__)
+            return None
 
     async def _camera_requires_rtsp(self, cloud_id: str) -> bool:
         """True only if the device supports RTSP but NOT WebRTC.
